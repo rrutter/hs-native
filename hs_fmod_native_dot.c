@@ -34,8 +34,10 @@
 
 #if defined(_WIN32)
 #  define HS_TLS __declspec(thread)
+#  define DOT_NOINLINE __declspec(noinline)
 #else
 #  define HS_TLS __thread
+#  define DOT_NOINLINE __attribute__((noinline))
 #endif
 
 static int dot_mode(void)
@@ -82,11 +84,13 @@ static inline u128 rot_load(const uint8_t* ls, uint32_t a)
 static unsigned long long g_dot_iters, g_dot_checked, g_dot_bad;
 static void dot_report(void)
 {
-    static HS_TLS unsigned long long last;
+    /* when the last line was printed: one for the program, not a thread-local (the mixer is one thread;
+     * on the PS5 a thread-local read here was an emulated-TLS call per loop, flight 203) */
+    static unsigned long long last;
     const unsigned long long n = __atomic_load_n(&g_dot_checked, __ATOMIC_RELAXED) +
                                  __atomic_load_n(&g_dot_iters, __ATOMIC_RELAXED);
-    if (n - last < 2000000) return;
-    last = n;
+    if (n - __atomic_load_n(&last, __ATOMIC_RELAXED) < 2000000) return;
+    __atomic_store_n(&last, n, __ATOMIC_RELAXED);
     fprintf(stderr, "[fmod-native] dot loop: %llu native iterations, %llu loops verified, %llu mismatched\n",
             (unsigned long long)g_dot_iters, (unsigned long long)g_dot_checked, (unsigned long long)g_dot_bad);
 }
@@ -114,9 +118,12 @@ static inline void dot_run(const spu_context* ctx, uint32_t n, DotEnd* e)
     e->r7 = spu_ls_read128(ctx, y - 4);                          /* lqx r7, r4, r13 in the last body */
 }
 
-static HS_TLS int t_pending;
-static HS_TLS uint32_t t_r84;
-static HS_TLS DotEnd t_end;
+/* mode 2 (check) only: the predicted end of the loop under way on this thread. Reached through a
+ * function that is not inlined, so mode 1 never touches it (the compiler had moved the thread-local
+ * lookup of t_pending to the top of the hook: an emulated-TLS call per loop on the PS5, flight 203) */
+typedef struct { int pending; uint32_t r84; DotEnd end; } DotPend;
+static HS_TLS DotPend t_dp;
+static DOT_NOINLINE DotPend* dot_pend(void) { return &t_dp; }
 
 /* hook at 0x1660, the loop test (entered before the first iteration and after each) */
 int hs_native_fmod_dot(spu_context* ctx, void (*lifted)(spu_context*))
@@ -125,12 +132,13 @@ int hs_native_fmod_dot(spu_context* ctx, void (*lifted)(spu_context*))
     const int m = dot_mode();
     if (!m) return 0;
     const int32_t n = (int32_t)ctx->gpr[84]._u32[0] - (int32_t)ctx->gpr[8]._u32[0];   /* body runs left */
-    if (m == 2 && t_pending) {
-        if (n > 0 && ctx->gpr[84]._u32[0] == t_r84 &&
-            t_end.r5._u32[0] - ctx->gpr[5]._u32[0] == 4u * (uint32_t)n) return 0;      /* inside the predicted loop */
-        t_pending = 0;
+    DotPend* const dp = m == 2 ? dot_pend() : 0;
+    if (m == 2 && dp->pending) {
+        if (n > 0 && ctx->gpr[84]._u32[0] == dp->r84 &&
+            dp->end.r5._u32[0] - ctx->gpr[5]._u32[0] == 4u * (uint32_t)n) return 0;      /* inside the predicted loop */
+        dp->pending = 0;
         if (n <= 0) {
-            const u128* e = &t_end.r2;
+            const u128* e = &dp->end.r2;
             int bad = -1;
             for (int i = 0; i < 8 && bad < 0; i++)
                 if (memcmp(&e[i], &ctx->gpr[k_reg[i]], sizeof(u128)) != 0) bad = k_reg[i];
@@ -150,9 +158,9 @@ int hs_native_fmod_dot(spu_context* ctx, void (*lifted)(spu_context*))
     if (ctx->gpr[13]._u32[0] != 0xFFFFFFFCu) return 0;
     if ((ctx->gpr[5]._u32[0] & 3) || (ctx->gpr[4]._u32[0] & 3)) return 0;
     if (m == 2) {
-        dot_run(ctx, (uint32_t)n, &t_end);
-        t_r84 = ctx->gpr[84]._u32[0];
-        t_pending = 1;
+        dot_run(ctx, (uint32_t)n, &dp->end);
+        dp->r84 = ctx->gpr[84]._u32[0];
+        dp->pending = 1;
         return 0;
     }
     if (m != 1) return 0;

@@ -60,21 +60,22 @@ static int us_mode(void)
 }
 
 /* Reads only inside plain guest main memory. Anything else (an EA the DMA engine maps
- * specially: RSX memory, an SPU's local store, ...) or a wild pointer sets t_bad_ea,
+ * specially: RSX memory, an SPU's local store, ...) or a wild pointer sets *bad (the job's
+ * own bad_ea, a local of compute(); a thread-local before flight 204, which on the PS5 cost
+ * an emulated-TLS call at the top of every ldq() and joint(): 4 M a second in 5-1, flight 203),
  * and the whole job falls back to the lifted main, which DMAs it as it always has. */
 #define US_EA_LO 0x00010000u
 #define US_EA_HI 0x30000000u
-static HS_TLS uint32_t t_bad_ea;
-static inline uint32_t rd32(uint32_t ea)
+static inline uint32_t rd32(uint32_t ea, uint32_t* bad)
 {
-    if (__builtin_expect(ea < US_EA_LO || ea > US_EA_HI - 4u, 0)) { if (!t_bad_ea) t_bad_ea = ea | 1u; return 0; }
+    if (__builtin_expect(ea < US_EA_LO || ea > US_EA_HI - 4u, 0)) { if (!*bad) *bad = ea | 1u; return 0; }
     const uint8_t* p = vm_base + ea;
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
-static inline u128 ldq(uint32_t ea)
+static inline u128 ldq(uint32_t ea, uint32_t* bad)
 {
     u128 v;
-    for (int i = 0; i < 4; i++) v._u32[i] = rd32(ea + 4u * (uint32_t)i);
+    for (int i = 0; i < 4; i++) v._u32[i] = rd32(ea + 4u * (uint32_t)i, bad);
     return v;
 }
 static inline u128 splat(u128 v, int i)
@@ -94,13 +95,13 @@ static inline u128 rowmul(u128 r, const u128 m[4])
     return spu_fma(splat(r, 3), m[3], a);
 }
 
-static inline void joint(uint32_t rec, u128 j[4])
+static inline void joint(uint32_t rec, u128 j[4], uint32_t* bad)
 {
-    const uint32_t idx = rd32(rec + 0x28);
+    const uint32_t idx = rd32(rec + 0x28, bad);
     uint32_t ea;
-    if (idx == 0xFFFFFFFFu) ea = rd32(rec + 0x10) + 0x30u;
-    else ea = rd32(rd32(rec + 0x20) + 0x1C) + idx * 64u;
-    for (int k = 0; k < 4; k++) j[k] = ldq(ea + 16u * (uint32_t)k);
+    if (idx == 0xFFFFFFFFu) ea = rd32(rec + 0x10, bad) + 0x30u;
+    else ea = rd32(rd32(rec + 0x20, bad) + 0x1C, bad) + idx * 64u;
+    for (int k = 0; k < 4; k++) j[k] = ldq(ea + 16u * (uint32_t)k, bad);
 }
 
 /* ---- prediction / output buffer (per worker thread) ---- */
@@ -141,7 +142,7 @@ static int compute(spu_context* ctx, uint32_t p)
     if (!t_buf && !(t_buf = (uint8_t*)malloc((size_t)US_MAX_MODELS * US_MAX_BONES * 48u))) return 0;
     uint32_t off = 0, bones = 0;
     t_nout = 0;
-    t_bad_ea = 0;
+    uint32_t bad_ea = 0;
     for (uint32_t k = 0; k < count; k++) {
         const uint32_t e = table + 16u * k;
         const uint32_t n = spu_ls_read32(ctx, e), bind = spu_ls_read32(ctx, e + 4),
@@ -150,7 +151,7 @@ static int compute(spu_context* ctx, uint32_t p)
         if (n > US_MAX_BONES || ((bind | recs | out) & 15u)) return 0;
         if (out < US_EA_LO || out > US_EA_HI - n * 48u) return 0;
         u128 j[4], m[4];
-        joint(recs, j);                                     /* the root: record 0 */
+        joint(recs, j, &bad_ea);                                     /* the root: record 0 */
         /* columns 0..2 of J (lanes: J0, J1, J2, J3 of that column) times {1,1,1,0} */
         for (int c = 0; c < 3; c++) {
             u128 col;
@@ -166,17 +167,17 @@ static int compute(spu_context* ctx, uint32_t p)
         uint8_t* o = t_buf + off;
         for (uint32_t i = 0; i < n; i++) {
             u128 b[4], c[4], d[4];
-            for (int r = 0; r < 4; r++) b[r] = ldq(bind + 64u * i + 16u * (uint32_t)r);
-            joint(recs + 48u * i, j);
+            for (int r = 0; r < 4; r++) b[r] = ldq(bind + 64u * i + 16u * (uint32_t)r, &bad_ea);
+            joint(recs + 48u * i, j, &bad_ea);
             for (int r = 0; r < 4; r++) c[r] = rowmul(b[r], j);
             for (int r = 0; r < 4; r++) d[r] = rowmul(c[r], m);
             for (int q = 0; q < 3; q++)                     /* transposed: quad q = lane q of D0..D3 */
                 for (int r = 0; r < 4; r++) put_be32(o + 48u * i + 16u * (uint32_t)q + 4u * (uint32_t)r, d[r]._u32[q]);
         }
-        if (t_bad_ea) {
+        if (bad_ea) {
             static int nlog = 0;
             if (nlog++ < 8) fprintf(stderr, "[skin-native] model %u of %u (n %u, records 0x%08X): read outside main memory (0x%08X): lifted job runs instead\n",
-                                    k, count, n, recs, t_bad_ea & ~1u);
+                                    k, count, n, recs, bad_ea & ~1u);
             return 0;
         }
         t_out[t_nout].ea = out; t_out[t_nout].bytes = n * 48u; t_out[t_nout].off = off; t_nout++;
@@ -228,9 +229,10 @@ static void after_job(spu_context* ctx, uint32_t sig)
         const unsigned long long nb = __atomic_add_fetch(&g_bad, 1, __ATOMIC_RELAXED);
         if (nb <= 12) {
             const uint32_t w = b & ~3u;
+            uint32_t bad_unused = 0;     /* the report's own read: a bad address just prints 0, as before */
             fprintf(stderr, "[skin-native] MISMATCH #%llu: model %u of %u, EA 0x%08X, bone %u quad %u lane %u: lifted %08X native %08X\n",
                     nb, k, t_nout, t_out[k].ea, w / 48u, (w % 48u) / 16u, (w % 16u) / 4u,
-                    rd32(t_out[k].ea + w), (uint32_t)exp[w] << 24 | (uint32_t)exp[w + 1] << 16 | (uint32_t)exp[w + 2] << 8 | exp[w + 3]);
+                    rd32(t_out[k].ea + w, &bad_unused), (uint32_t)exp[w] << 24 | (uint32_t)exp[w + 1] << 16 | (uint32_t)exp[w + 2] << 8 | exp[w + 3]);
         }
         break;
     }
