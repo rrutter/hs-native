@@ -102,6 +102,11 @@ typedef struct { uint8_t* ls; uint32_t S, P, W, CN, i, max; int act; } FX;
 
 static unsigned long long g_x4_calls, g_x4_flags, g_x4_iters;   /* no lock: approximate */
 
+#ifdef HS_CLOTH_NANLOG        /* diagnostic builds only: hs_cloth_nan.h */
+static int cn_on(void);
+static void cn_coincide(spu_context* ctx, uint32_t S, uint32_t P, uint32_t i, uint32_t a, uint32_t b, uint32_t wa, uint32_t wb);
+#endif
+
 /* 0x4138 for cx[0..n-1], n = 1..4. Every context is at the function's entry with interrupts
  * off (the caller checks). Leaves lane 0 of $3 (all four lanes carry it); pc is the caller's. */
 void hs_flags_4138_hand(spu_context** cx, int n)
@@ -122,6 +127,9 @@ void hs_flags_4138_hand(spu_context** cx, int n)
     const u128 one1 = splat(0x3F800001u), half = splat(0x3F000000u), zero = splat(0), sign = splat(0x80000000u);
     u128 MAX = zero;
     unsigned long long iters = 0;
+#ifdef HS_CLOTH_NANLOG
+    const int look = cn_on();                               /* HS_FLAGS_NANLOG */
+#endif
     while (active) {
         u128 d[4], pa[4], L, REST, SCALE, WA, WB;
         uint32_t aA[4], aB[4];
@@ -149,6 +157,9 @@ void hs_flags_4138_hand(spu_context** cx, int n)
             r_2 = spu_fa(r_2, r_4);
             d[f] = r_7;
             L._u32[f] = r_2._u32[0];
+#ifdef HS_CLOTH_NANLOG
+            if (__builtin_expect(look, 0) && (L._u32[f] & 0x7F800000u) == 0) cn_coincide(cx[f], x->S, x->P, x->i, aA[f], aB[f], WA._u32[f], WB._u32[f]);
+#endif
         }
         /* lane f = flag f; the lifted statements in their order */
         const u128 r_11 = spu_fa(WA, WB);
@@ -369,7 +380,26 @@ static void ab_tick(void)
     if (__atomic_exchange_n(&g_ab_off, off, __ATOMIC_RELAXED) != off) fprintf(stderr, "[flags-x4] batch %s\n", off ? "off" : "on");
 }
 
+#ifdef HS_CLOTH_NANLOG
+#include "hs_cloth_nan.h"
+static int flags_hook_in(spu_context*, void (*)(spu_context*), int (*)(spu_context*), unsigned);
 int hs_flags_hook(spu_context* ctx, void (*lifted)(spu_context*), int (*nat)(spu_context*), unsigned addr)
+{
+    if (__builtin_expect(addr == 0x4138u && cn_on(), 0)) {         /* HS_FLAGS_NANLOG=1: hs_cloth_nan.h */
+        const uint32_t S = ctx->gpr[3]._u32[0], P = ctx->gpr[4]._u32[0];
+        const unsigned long long lone = g_x4_flags;
+        CnCtx* c = cn_begin(ctx);
+        const int r = flags_hook_in(ctx, lifted, nat, addr);
+        if (c && r) cn_end(c, ctx, S, P, g_x4_flags != lone ? "hand, or beside it" : "tree or lifted");   /* r = 0: the lifted code runs after this; the job's next call sees its result */
+        return r;
+    }
+    return flags_hook_in(ctx, lifted, nat, addr);
+}
+#define HS_FLAGS_HOOK static int flags_hook_in
+#else
+#define HS_FLAGS_HOOK int hs_flags_hook
+#endif
+HS_FLAGS_HOOK(spu_context* ctx, void (*lifted)(spu_context*), int (*nat)(spu_context*), unsigned addr)
 {
     static int s_mode = -1, s_test;
     if (__builtin_expect(s_mode < 0, 0)) {
