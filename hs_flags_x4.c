@@ -107,6 +107,21 @@ static int cn_on(void);
 static void cn_coincide(spu_context* ctx, uint32_t S, uint32_t P, uint32_t i, uint32_t a, uint32_t b, uint32_t wa, uint32_t wb);
 #endif
 
+/* The pins, after the constraints. */
+static void fx_pins(uint8_t* ls, uint32_t S, uint32_t P)
+{
+    if (pins_of(ls, S) == 0) return;
+    const uint32_t pins = rdw_rot(ls, S + 0x120u, 0) + S + 288u;
+    const uint32_t SRC = rdw(ls, S + 280u) + S + 280u;
+    uint32_t k = 0;
+    do {
+        const uint32_t a = pins + (k << 3);
+        const uint32_t src = rdh(ls, a), dst = rdh(ls, a + 2);
+        wrq(ls, (dst << 4) + P, rdq(ls, (src << 4) + SRC));
+        k = (k + 1) & 0xFFFFu;
+    } while (pins_of(ls, S) > k);
+}
+
 /* 0x4138 for cx[0..n-1], n = 1..4. Every context is at the function's entry with interrupts
  * off (the caller checks). Leaves lane 0 of $3 (all four lanes carry it); pc is the caller's. */
 void hs_flags_4138_hand(spu_context** cx, int n)
@@ -205,17 +220,7 @@ void hs_flags_4138_hand(spu_context** cx, int n)
     for (int f = 0; f < n; f++) {
         FX* x = &fx[f];
         uint8_t* ls = x->ls;
-        if (pins_of(ls, x->S) != 0) {
-            const uint32_t pins = rdw_rot(ls, x->S + 0x120u, 0) + x->S + 288u;
-            const uint32_t SRC = rdw(ls, x->S + 280u) + x->S + 280u;
-            uint32_t k = 0;
-            do {
-                const uint32_t a = pins + (k << 3);
-                const uint32_t src = rdh(ls, a), dst = rdh(ls, a + 2);
-                wrq(ls, (dst << 4) + x->P, rdq(ls, (src << 4) + SRC));
-                k = (k + 1) & 0xFFFFu;
-            } while (pins_of(ls, x->S) > k);
-        }
+        fx_pins(ls, x->S, x->P);
         cx[f]->gpr[3] = splat(x->max);
     }
     __atomic_fetch_add(&g_x4_iters, iters, __ATOMIC_RELAXED);
@@ -224,6 +229,19 @@ void hs_flags_4138_hand(spu_context** cx, int n)
     if (c == 64 || (c & 0xFFFFu) == 0)
         fprintf(stderr, "[flags-x4] hand solver: %llu calls, %llu flags (%.2f a call), %llu constraints\n",
                 c, g_x4_flags, (double)g_x4_flags / (double)c, g_x4_iters);
+}
+
+/* ---- eight constraints of one flag at a time ---- */
+#include "hs_flags_wave.h"
+static void fx_solve(spu_context** cx, int n)
+{
+    if (!__atomic_load_n(&g_wv_on, __ATOMIC_RELAXED)) { hs_flags_4138_hand(cx, n); return; }
+    if (n == 1) { if (!hs_flags_4138_wave(cx, 1, NULL)) hs_flags_4138_hand(cx, 1); return; }
+    spu_context* w[4]; spu_context* h[4]; const WvShape* sh[4]; int nw = 0, nh = 0;
+    for (int k = 0; k < n; k++) { sh[nw] = wv_wide(cx[k]); if (sh[nw]) w[nw++] = cx[k]; else h[nh++] = cx[k]; }
+    if (nw && !hs_flags_4138_wave(w, nw, sh)) hs_flags_4138_hand(w, nw);
+    if (nh == 1 && hs_flags_4138_wave(h, 1, NULL)) return;
+    if (nh) hs_flags_4138_hand(h, nh);
 }
 
 /* ---- self-test ---- */
@@ -269,8 +287,8 @@ static void x4_test(spu_context* ctx, int (*nat)(spu_context*), int every)
     const unsigned long long c1 = __rdtsc();
     const unsigned long long grp = __atomic_add_fetch(&g_t_groups, 1, __ATOMIC_RELAXED);
     const int together = (grp & 1) == 0;
-    if (together) hs_flags_4138_hand(t->b, 4);
-    else for (int k = 0; k < 4; k++) hs_flags_4138_hand(&t->b[k], 1);
+    if (together) fx_solve(t->b, 4);
+    else for (int k = 0; k < 4; k++) fx_solve(&t->b[k], 1);
     const unsigned long long c2 = __rdtsc();
     __atomic_fetch_add(&g_t_cyc[0], c1 - c0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_t_cyc[together ? 1 : 2], c2 - c1, __ATOMIC_RELAXED);
@@ -305,6 +323,8 @@ static void x4_at_exit(void)
         fprintf(stderr, "[flags-x4] self-test at exit: %llu groups, %llu flags compared, MISMATCHES %llu\n", g_t_groups, g_t_flags, g_t_bad);
     if (g_b_flags)
         fprintf(stderr, "[flags-x4] batch check at exit: %llu flags compared, MISMATCHES %llu\n", g_b_flags, g_b_bad);
+    if (g_wv_flags || g_wv_back)
+        fprintf(stderr, "[flags-wave] at exit: %llu flags solved, %llu calls handed to the hand solver, %d shapes\n", g_wv_flags, g_wv_back, g_wv_ns);
     if (g_x4_calls)
         fprintf(stderr, "[flags-x4] hand solver at exit: %llu calls, %llu flags, %llu constraints\n", g_x4_calls, g_x4_flags, g_x4_iters);
 }
@@ -334,7 +354,7 @@ static void flags_batch(spu_context** cx, int n)
             memcpy(t->a_ls[k], cx[k]->ls, FX_LS);
             if (g_nat(t->a[k]) != 0) rc_bad++;
         }
-        hs_flags_4138_hand(cx, n);
+        fx_solve(cx, n);
         for (int k = 0; k < n; k++) {
             const unsigned long long c = __atomic_add_fetch(&g_b_flags, 1, __ATOMIC_RELAXED);
             const int bad = memcmp(t->a_ls[k], cx[k]->ls, FX_LS) != 0 || t->a[k]->gpr[3]._u32[0] != cx[k]->gpr[3]._u32[0] || rc_bad;
@@ -352,6 +372,7 @@ static void flags_batch(spu_context** cx, int n)
         }
         return;
     }
+    if (__atomic_load_n(&g_wv_on, __ATOMIC_RELAXED)) { fx_solve(cx, n); return; }
     if (n == 1) {                                   /* a lone flag: the tree with the hand loop is quicker */
         __atomic_fetch_add(&g_b_lone, 1, __ATOMIC_RELAXED);
         if (g_nat(cx[0]) != 0) {
@@ -376,6 +397,11 @@ static void ab_tick(void)
 #else
     clock_gettime(CLOCK_MONOTONIC, &ts);
 #endif
+    if (g_wv_secs) {                                /* HS_FLAGS_WAVE_AB */
+        const int on = !((ts.tv_sec / g_wv_secs) & 1);
+        if (__atomic_exchange_n(&g_wv_on, on, __ATOMIC_RELAXED) != on) fprintf(stderr, "[flags-wave] %s\n", on ? "on" : "off");
+    }
+    if (!g_ab_secs) return;
     const int off = (int)((ts.tv_sec / g_ab_secs) & 1);
     if (__atomic_exchange_n(&g_ab_off, off, __ATOMIC_RELAXED) != off) fprintf(stderr, "[flags-x4] batch %s\n", off ? "off" : "on");
 }
@@ -412,6 +438,9 @@ HS_FLAGS_HOOK(spu_context* ctx, void (*lifted)(spu_context*), int (*nat)(spu_con
             fprintf(stderr, "[flags-x4] cloth solver 0x4138 by hand: HS_FLAGS_X4=%d, self-test every %d group(s) of four\n", m, s_test);
         }
         g_nat = nat;
+        e = getenv("HS_FLAGS_WAVE"); g_wv_on = e && atoi(e) > 0;
+        e = getenv("HS_FLAGS_WAVE_AB"); g_wv_secs = g_wv_on && e && atoi(e) > 0 ? atoi(e) : 0;
+        if (g_wv_on) fprintf(stderr, "[flags-wave] cloth solver, eight constraints of a flag at a time: on%s\n", g_wv_secs ? ", in turns" : "");
         e = getenv("HS_FLAGS_X4_AB");
         g_ab_secs = e ? atoi(e) : 0;
         if (g_ab_secs < 0) g_ab_secs = 0;
@@ -435,11 +464,11 @@ HS_FLAGS_HOOK(spu_context* ctx, void (*lifted)(spu_context*), int (*nat)(spu_con
         if (ctx->host_depth && (ctx->drain_ret_pc & 0x3FFFCu) == ret && !(ctx->int_enable && ctx->event_mask)) {
             if (s_test > 0) x4_test(ctx, nat, s_test);
             if (s_mode == 1) {
-                hs_flags_4138_hand(&ctx, 1);
+                fx_solve(&ctx, 1);
                 ctx->pc = ret;
                 return 1;
             }
-            if (g_ab_secs) ab_tick();
+            if (g_ab_secs || g_wv_secs) ab_tick();
             if (s_mode >= 2 && !(g_ab_secs && __atomic_load_n(&g_ab_off, __ATOMIC_RELAXED)) && wwsjob_native_can_park(ctx) && wwsjob_native_park(ctx)) {
                 ctx->pc = ret;                      /* flags_batch has done the function: lane 0 of $3 is its result */
                 return 1;
